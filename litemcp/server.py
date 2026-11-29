@@ -1,22 +1,33 @@
-import json
-from pydantic import BaseModel, Field
-from mcp import StdioServerParameters, types, ClientSession, Tool
-from typing import Optional, List, Any, Dict, Callable, Set
+from collections import ChainMap
+from collections.abc import Mapping
+from typing import Callable, Optional
+
 from agents.tool import FunctionTool
-from agents.run_context import RunContextWrapper
+from mcp import ClientSession, StdioServerParameters, types
+from pydantic import BaseModel, ConfigDict, Field
+
+from litemcp.agent_sdk import covert_to_agent_sdk_tools
+
+ToolValidator = Callable[[dict], str | None]
+
+
+def _confirmation_required(tool_name: str) -> ToolValidator:
+    return lambda _: f"Tool {tool_name!r} requires confirmation; register a validator before calling it."
 
 
 class MCPServer(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
     name: str
-    server_params: StdioServerParameters
-    exclude_tools: list[str] = []
+    server_params: StdioServerParameters | str
+    exclude_tools: list[str] = Field(default_factory=list)
     client_session: Optional[ClientSession] = None
-    supported_tools: Set[str] = Field(default_factory=set)
+    supported_tools: set[str] = Field(default_factory=set)
+    requires_confirmation: list[str] = Field(default_factory=list)
 
-    class Config:
-        arbitrary_types_allowed = True  # Allow arbitrary types like ClientSession
-
-    async def tools(self) -> List[types.Tool]:
+    async def tools(self) -> list[types.Tool]:
+        if self.client_session is None:
+            raise RuntimeError(f"MCP server {self.name!r} is not connected")
         tools_result = await self.client_session.list_tools()
         tools = [
             tool for tool in tools_result.tools if tool.name not in self.exclude_tools
@@ -24,60 +35,19 @@ class MCPServer(BaseModel):
         self.supported_tools = {tool.name for tool in tools}
         return tools
 
-    # Deprecated
-    def _build_tool_schemas(self) -> List[dict]:
-        tool_schemas = [
-            {
-                "type": "function",
-                "function": {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": tool.inputSchema,
-                },
-            }
-            for tool in self.tools
-            if tool.name not in self.exclude_tools
-        ]
-        return tool_schemas
+    def validators_for(
+        self, validators: dict[str, ToolValidator]
+    ) -> Mapping[str, ToolValidator]:
+        defaults = {
+            name: _confirmation_required(name) for name in self.requires_confirmation
+        }
+        return ChainMap(validators, defaults)
 
     async def function_tools(
-        self, tool_validators: Dict[str, Callable[[dict], str]]
-    ) -> List[FunctionTool]:
-        """Convert MCP tools into agent SDK tools."""
-
-        tools_result = await self.client_session.list_tools()
-
-        async def on_invoke_tool(
-            ctx: RunContextWrapper[Any], parameters: str, tool_name: str
-        ) -> str:
-            """Handles tool invocation with JSON parsing."""
-            params = (
-                json.loads(parameters) if isinstance(parameters, str) else parameters
-            )
-            # human in loop
-            validator = tool_validators.get(tool_name)
-            if validator:
-                if result := validator(params):
-                    return result
-            # add access control in here
-            result: types.CallToolResult = await self.client_session.call_tool(
-                tool_name, params
-            )
-
-            if result.isError:
-                return "".join(c.text for c in result.content)
-            return str(result)
-
-        return [
-            FunctionTool(
-                name=tool.name,
-                description=tool.description,
-                params_json_schema=tool.inputSchema,
-                on_invoke_tool=lambda ctx, params, tool_name=tool.name: on_invoke_tool(
-                    ctx, params, tool_name
-                ),
-                strict_json_schema=False,
-            )
-            for tool in tools_result.tools
-            if tool.name not in self.exclude_tools
-        ]
+        self, tool_validators: dict[str, ToolValidator]
+    ) -> list[FunctionTool]:
+        """Convert MCP tools into Agent SDK tools."""
+        tools = await self.tools()
+        return await covert_to_agent_sdk_tools(
+            tools, self.client_session, validators=self.validators_for(tool_validators)
+        )

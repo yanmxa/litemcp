@@ -22,6 +22,8 @@ pip install litemcp
 
 `litemcp` allows you to integrate tools from an MCP server into various LLM runtimes, including the OpenAI Agent SDK, LangChain, and direct OpenAI API calls.
 
+Tool discovery is shared by concurrent callers and cached for each `async with MCPServerManager(...)` block. Open a new block to refresh the tool list. You can run tool calls concurrently inside that block, but await them all before leaving it (for example, use `asyncio.TaskGroup`). Do not enter the same manager instance twice at the same time.
+
 Below are three examples showing how to use `litemcp` in different contexts:
 
 ### ✅ OpenAI Agent SDK Integration
@@ -59,12 +61,12 @@ async def main(config):
             SystemMessage(content="You're a helpful assistant"),
             HumanMessage(content="List the dirs in the /Users"),
         ]
-        tool_calls = chat_with_tools.invoke(messages).tool_calls
+        tool_calls = (await chat_with_tools.ainvoke(messages)).tool_calls
 
         # invoke the tool_call
         tool_map = {tool.name: tool for tool in tools}
         for tool_call in tool_calls:
-            selected_tool = tool_map[tool_call["name"].lower()]
+            selected_tool = tool_map[tool_call["name"]]
             tool_output = await selected_tool.ainvoke(tool_call["args"])
             print(tool_output)
 ```
@@ -73,50 +75,39 @@ async def main(config):
 
 ```python
 async def main(config):
-    client = OpenAI()
+    client = AsyncOpenAI()
 
-    async with MCPServerManager(config) as server_manager:
+    async with client, MCPServerManager(config) as server_manager:
         schemas = await server_manager.schemas()
 
-        completion = client.chat.completions.create(
+        completion = await client.chat.completions.create(
             model="gpt-4o",
             messages=[{"role": "user", "content": "List the dirs in the /Users"}],
             tools=schemas,
         )
 
-        print(completion.choices[0].message.tool_calls)
-
-        # Execute the selected tool
-        tool_call = completion.choices[0].message.tool_calls[0]
-        result = await server_manager.tool_call(
-            tool_call.function.name, tool_call.function.arguments
-        )
-        print(result.content[0].text)
+        for tool_call in completion.choices[0].message.tool_calls or []:
+            result = await server_manager.tool_call(
+                tool_call.function.name, tool_call.function.arguments
+            )
+            if isinstance(result, str):
+                print(result)  # The validator denied the call.
+            elif result is not None:
+                print(result.content)
 ```
 
 ### 🔐 Tool Call Validator(Optional)
 
-You can add a **custom validation function** to control MCP tool calls. This helps prevent server tools from directly accessing your system without permission—such as integrating a **human-in-the-loop** step.
+Use `register_validator` to validate tool arguments or require approval before a call. To enforce approval, list the tool in its server's `requires_confirmation` setting: the manager will block it if no validator is registered. A registered validator must return `None` or an empty string to allow the call, or a non-empty message to deny it. This applies to the OpenAI Agents SDK, LangChain, and direct calls through `tool_call`.
 
 #### 1. Define the Validator
 
 ```python
-def applier_validator(func_args) -> Optional[str]:
-    """
-    Return:
-    - None: allow the tool call
-    - str : block the tool call and return message instead
-    """
-    user_input = console.input(
-        f"  🛠  Cluster - [yellow]{cluster}[/yellow] ⎈ Proceed with this YAML? (yes/no): "
-    ).strip().lower()
-
-    if user_input in {"yes", "y"}:
+def applier_validator(func_args) -> str | None:
+    answer = input("Proceed with this YAML? (yes/no): ").strip().lower()
+    if answer in {"yes", "y"}:
         return None
-    if user_input in {"no", "n"}:
-        console.print("[red]Exiting process.[/red]")
-        sys.exit(0)
-    return user_input
+    return "Tool call denied: approval was not given."
 ```
 
 #### 2. Register the Validator with MCP Server
@@ -132,11 +123,14 @@ async with MCPServerManager(sys.argv[1]) as server_manager:
 
 ## 📖 MCP Configuration Schema
 
-Configure your MCP environment with optional server enabling and tool exclusion:
+Each MCP server uses one of two transports: set `command` (with optional `args` and `env`) for a local stdio process, or set `url` to the SSE endpoint of a running MCP server. Do not set both. The same configuration can contain both kinds of servers.
 
 ```json
 {
   "mcpServers": {
+    "puppeteer": {
+      "url": "http://127.0.0.1:8000/sse"
+    },
     "fetch": {
       "command": "uvx",
       "args": ["mcp-server-fetch"]
@@ -165,7 +159,9 @@ Configure your MCP environment with optional server enabling and tool exclusion:
 ```
 
 - Use `"enabled": true/false` to activate or deactivate servers.
-- Use `"exclude_tools"` to omit unnecessary tools from the current MCP server.
+- Use `"exclude_tools"` to omit tools from a server. Exposed tool names must be unique across enabled, selected servers; exclude duplicates to avoid ambiguous routing.
+- Stdio processes inherit only the MCP SDK's default environment, not the client's full environment. Explicitly supply any extra variables a trusted server needs via `"env"`.
+- A `url` must point to an MCP SSE endpoint, not a Streamable HTTP endpoint. Only connect to servers you trust.
 
 ## 📖 Documentation
 
