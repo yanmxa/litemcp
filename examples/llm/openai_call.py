@@ -1,6 +1,6 @@
 import asyncio
 import sys
-from openai import OpenAI
+from openai import AsyncOpenAI
 
 from dotenv import load_dotenv
 
@@ -10,22 +10,22 @@ load_dotenv()
 
 
 async def main(config):
-    client = OpenAI()
-    async with MCPServerManager(config) as server_manager:
+    client = AsyncOpenAI()
+    async with client, MCPServerManager(config) as server_manager:
         schemas = await server_manager.schemas()
-        completion = client.chat.completions.create(
+        completion = await client.chat.completions.create(
             model="gpt-4o",
             messages=[{"role": "user", "content": "List the dirs in the /Users"}],
             tools=schemas,
         )
-        print(completion.choices[0].message.tool_calls)
-
-        # tool call
-        tool_call = completion.choices[0].message.tool_calls[0]
-        result = await server_manager.tool_call(
-            tool_call.function.name, tool_call.function.arguments
-        )
-        print(result.content[0].text)
+        for tool_call in completion.choices[0].message.tool_calls or []:
+            result = await server_manager.tool_call(
+                tool_call.function.name, tool_call.function.arguments
+            )
+            if isinstance(result, str):
+                print(result)
+            elif result is not None:
+                print(result.content)
 
 
 if __name__ == "__main__":

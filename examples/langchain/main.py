@@ -23,12 +23,12 @@ async def main(config):
             SystemMessage(content="You're a helpful assistant"),
             HumanMessage(content="List the dirs in the /Users"),
         ]
-        tool_calls = chat_with_tools.invoke(messages).tool_calls
+        tool_calls = (await chat_with_tools.ainvoke(messages)).tool_calls
 
         # invoke the tool_call
         tool_map = {tool.name: tool for tool in tools}
         for tool_call in tool_calls:
-            selected_tool = tool_map[tool_call["name"].lower()]
+            selected_tool = tool_map[tool_call["name"]]
             tool_output = await selected_tool.ainvoke(tool_call["args"])
             print(tool_output)
 
